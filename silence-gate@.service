@@ -1,0 +1,12 @@
+[Unit]
+Description=Release Bluetooth headphones %i while audio is silent
+After=pipewire.service wireplumber.service
+PartOf=wireplumber.service
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/pipewire-silence-gate/silence_gate.py %i
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
