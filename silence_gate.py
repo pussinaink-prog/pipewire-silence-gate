@@ -292,6 +292,10 @@ class SilenceGate:
         monitor = self.monitor
         return monitor is not None and monitor.poll() is None
 
+    def _meter_alive(self, serial):
+        recorder = self.recorders.get(serial)
+        return recorder is not None and recorder.poll() is None
+
     def _wait_timeout(self, now=None):
         if not self.active:
             return None if self._monitor_alive() else IDLE_POLL
@@ -457,7 +461,9 @@ class SilenceGate:
             heard_sound = now - self.last_sound.get(serial, 0.0) < QUIET
             last_seen = self.last_pcm.get(serial, self.parked_at.get(serial, 0.0))
             stalled = now - last_seen >= QUIET
-            if heard_sound or stalled:
+            recorder = self.recorders.get(serial)
+            meter_exited = recorder is not None and recorder.poll() is not None
+            if heard_sound or stalled or meter_exited:
                 self._unpark_stream(serial, nodes, routes)
 
         if not self.parked and self.closed:
@@ -470,7 +476,7 @@ class SilenceGate:
         to_park = [
             (serial, streams[serial])
             for serial in graph["feeding"]
-            if serial in self.recorders
+            if self._meter_alive(serial)
             and serial in self.last_pcm
             and now - self.last_pcm[serial] < QUIET
             and now - self.last_sound.get(serial, now) >= QUIET
@@ -492,7 +498,7 @@ class SilenceGate:
         for serial in graph["feeding"]:
             if (
                 serial not in self.parked
-                and serial in self.recorders
+                and self._meter_alive(serial)
                 and serial in self.last_pcm
                 and now - self.last_pcm[serial] < QUIET
             ):
@@ -565,6 +571,9 @@ class SilenceGate:
                 process.wait(timeout=2)
             except Exception:
                 pass
+        with self.lock:
+            if self.recorders.get(serial) is process and serial in self.parked:
+                self.wake.set()
         if self.recorders.get(serial) is process and not self.stop_event.wait(METER_RETRY):
             with self.lock:
                 if self.recorders.get(serial) is process:
