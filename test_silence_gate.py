@@ -56,6 +56,18 @@ class GateChecks(unittest.TestCase):
         self.assertTrue(gate.has_sound(array("h", [0, -12, 0]).tobytes()))
         self.assertFalse(gate.has_sound(b"\x01"))
 
+    def test_set_metadata_passes_negative_sentinels_as_positional_arguments(self):
+        prefix = ["pw-metadata", "-n", "default"]
+        cases = [
+            ({"value": "-1", "type": "Spa:Id"}, ["--", "20", "target.node", "-1", "Spa:Id"]),
+            ({"value": -1, "type": "Spa:Id"}, ["--", "20", "target.node", "-1", "Spa:Id"]),
+            (None, ["-d", "--", "20", "target.node"]),
+        ]
+        for entry, expected in cases:
+            with self.subTest(entry=entry), patch.object(gate.subprocess, "run") as run:
+                gate.set_metadata(20, "target.node", entry)
+                self.assertEqual(run.call_args.args[0], prefix + expected)
+
     def test_analyze_graph_scopes_to_headphones_and_detects_reclaim_and_stray(self):
         items = [
             _node(10, 100, "Audio/Sink", "bluez_output.AA:BB:CC:DD:EE:FF"),
@@ -281,6 +293,86 @@ class GateChecks(unittest.TestCase):
         with patch.object(gate.subprocess, "Popen") as popen:
             g.listen({200}, 10.0)
         popen.assert_not_called()
+
+    def test_exited_meter_does_not_park_or_schedule_a_feeding_stream(self):
+        items = [
+            _node(10, 100, "Audio/Sink", "bluez_output.AA:BB:CC:DD:EE:FF"),
+            _node(20, 200, "Stream/Output/Audio", "BrowserA"),
+            _link(20, 10),
+        ]
+        for last_sound in (10.0, 12.0):
+            with self.subTest(last_sound=last_sound):
+                g = gate.SilenceGate("AA:BB:CC:DD:EE:FF")
+                meter = Mock()
+                meter.poll.return_value = 1
+                g.recorders[200] = meter
+                g.last_sound[200] = last_sound
+                g.last_pcm[200] = 13.9
+                with patch.object(gate, "snapshot", return_value=items), \
+                     patch.object(gate.time, "monotonic", return_value=14.0), \
+                     patch.object(gate.subprocess, "Popen") as popen, \
+                     patch.object(g, "_create_null_sink") as create, \
+                     patch.object(gate, "set_metadata") as set_meta:
+                    g.step()
+                self.assertEqual(g.parked, {})
+                self.assertIsNone(g.next_deadline)
+                self.assertIs(g.recorders[200], meter)
+                create.assert_not_called()
+                set_meta.assert_not_called()
+                popen.assert_not_called()
+
+    def test_exited_meter_unparks_its_stream_without_an_early_restart(self):
+        g = gate.SilenceGate("AA:BB:CC:DD:EE:FF")
+        g.owner = Mock()
+        g.owner.poll.return_value = None
+        g.null_node_id = 99
+        g.null_serial = 999
+        dead, live = Mock(), Mock()
+        dead.poll.return_value = 1
+        live.poll.return_value = None
+        g.recorders = {200: dead, 201: live}
+        no_routes = {"target.object": None, "target.node": None}
+        g.parked = {200: (20, dict(no_routes)), 201: (21, dict(no_routes))}
+        g.parked_at = {200: 13.0, 201: 13.0}
+        g.last_pcm = {200: 13.9, 201: 13.9}
+        g.last_sound = {200: 10.0, 201: 10.0}
+        items = [
+            _node(10, 100, "Audio/Sink", "bluez_output.AA:BB:CC:DD:EE:FF"),
+            _node(99, 999, "Audio/Sink", "silence-gate-1"),
+            _node(20, 200, "Stream/Output/Audio", "BrowserA"),
+            _node(21, 201, "Stream/Output/Audio", "BrowserB"),
+            _link(20, 99),
+            _link(21, 99),
+        ]
+        with patch.object(gate, "snapshot", return_value=items), \
+             patch.object(gate.time, "monotonic", return_value=14.0), \
+             patch.object(gate.subprocess, "Popen") as popen, \
+             patch.object(gate, "set_metadata") as set_meta:
+            g.step()
+        self.assertEqual(set(g.parked), {201})
+        self.assertEqual({call.args[0] for call in set_meta.call_args_list}, {20})
+        self.assertIs(g.recorders[200], dead)
+        popen.assert_not_called()
+
+    def test_meter_exit_wakes_gate_before_retry_delay_only_when_parked(self):
+        for parked in (True, False):
+            with self.subTest(parked=parked):
+                g = gate.SilenceGate("AA:BB:CC:DD:EE:FF")
+                meter = Mock()
+                meter.stdout.read1.return_value = b""
+                g.recorders[200] = meter
+                if parked:
+                    g.parked[200] = (20, {"target.object": None, "target.node": None})
+                observed = []
+
+                def fake_wait(delay):
+                    observed.append((delay, g.wake.is_set(), g.recorders.get(200) is meter))
+                    return False
+
+                with patch.object(g.stop_event, "wait", side_effect=fake_wait):
+                    g.measure(200, meter)
+                self.assertEqual(observed, [(gate.METER_RETRY, parked, True)])
+                self.assertNotIn(200, g.recorders)
 
     def test_dead_owner_restores_routes_still_pointing_at_null_sink(self):
         g = gate.SilenceGate("AA:BB:CC:DD:EE:FF")
