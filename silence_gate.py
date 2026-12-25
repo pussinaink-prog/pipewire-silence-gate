@@ -159,12 +159,12 @@ def set_metadata(subject, key, entry):
     """Write a saved metadata entry back, or delete the key when there was none."""
     command = ["pw-metadata", "-n", "default"]
     if entry is None:
-        command += ["-d", str(subject), key]
+        command += ["-d", "--", str(subject), key]
     else:
         value = entry["value"]
         if not isinstance(value, str):
             value = json.dumps(value)
-        command += [str(subject), key, value, entry["type"]]
+        command += ["--", str(subject), key, value, entry["type"]]
     subprocess.run(command, check=True, capture_output=True, timeout=5)
 
 

@@ -56,6 +56,18 @@ class GateChecks(unittest.TestCase):
         self.assertTrue(gate.has_sound(array("h", [0, -12, 0]).tobytes()))
         self.assertFalse(gate.has_sound(b"\x01"))
 
+    def test_set_metadata_passes_negative_sentinels_as_positional_arguments(self):
+        prefix = ["pw-metadata", "-n", "default"]
+        cases = [
+            ({"value": "-1", "type": "Spa:Id"}, ["--", "20", "target.node", "-1", "Spa:Id"]),
+            ({"value": -1, "type": "Spa:Id"}, ["--", "20", "target.node", "-1", "Spa:Id"]),
+            (None, ["-d", "--", "20", "target.node"]),
+        ]
+        for entry, expected in cases:
+            with self.subTest(entry=entry), patch.object(gate.subprocess, "run") as run:
+                gate.set_metadata(20, "target.node", entry)
+                self.assertEqual(run.call_args.args[0], prefix + expected)
+
     def test_analyze_graph_scopes_to_headphones_and_detects_reclaim_and_stray(self):
         items = [
             _node(10, 100, "Audio/Sink", "bluez_output.AA:BB:CC:DD:EE:FF"),
