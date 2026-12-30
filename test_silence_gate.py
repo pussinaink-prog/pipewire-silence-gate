@@ -431,9 +431,13 @@ class GateChecks(unittest.TestCase):
         world.writes = []
         world.during_creation = lambda: None
         world.defer_writes = False
+        world.on_write = lambda: None
+        world.on_snapshot = lambda: None
+        world.clock = 0.0
         serials = iter(created_serials)
 
         def fake_snapshot():
+            world.on_snapshot()
             entries = [
                 {"subject": subject, "key": key, **entry}
                 for (subject, key), entry in world.routes.items()
@@ -442,6 +446,7 @@ class GateChecks(unittest.TestCase):
 
         def fake_set(subject, key, entry):
             world.writes.append((subject, key, entry and str(entry["value"])))
+            world.on_write()
             if world.defer_writes:
                 return
             if entry is None:
@@ -460,7 +465,8 @@ class GateChecks(unittest.TestCase):
             g.last_pcm[200] = now
             if sound:
                 g.last_sound[200] = now
-            with patch.object(gate.time, "monotonic", return_value=now):
+            world.clock = now
+            with patch.object(gate.time, "monotonic", side_effect=lambda: world.clock):
                 g.step()
 
         world.tick = tick
@@ -566,6 +572,7 @@ class GateChecks(unittest.TestCase):
 
                 world.defer_writes = False
                 world.routes[20, "target.object"] = headphones
+                world.tick(20.4)
                 world.tick(23.5)
                 self.assertIn(200, g.parked)
                 world.tick(24.0, sound=True)
@@ -585,16 +592,177 @@ class GateChecks(unittest.TestCase):
         world.links[20] = 99
         world.nodes.append(_node(99, 999, "Audio/Sink", "dead-sink"))
         g.owner.poll.return_value = 1
-        recover = g._unpark_stream
 
-        def relink(*args, **kwargs):
-            recover(*args, **kwargs)
+        def relink():
             world.nodes.pop()
             world.links[20] = 10
 
-        with patch.object(g, "_unpark_stream", side_effect=relink):
-            world.tick(20.0)
+        world.on_write = relink
+        world.tick(20.0)
         self.assertEqual(g.listen.call_args.args[0], {200})
+
+    def _park_then_fail_restore(self, created_serials):
+        headphones = {"value": "100", "type": "Spa:Id"}
+        g, world = self._simulated_gate({"target.object": headphones}, created_serials)
+        g.last_sound[200] = 10.0
+        world.tick(14.0)
+        self.assertEqual(world.writes, [(20, "target.object", "999")])
+        world.writes.clear()
+        g.owner.poll.return_value = 1
+        world.on_write = Mock(side_effect=RuntimeError("pw-metadata failed"))
+        world.tick(20.0)
+        self.assertEqual(world.writes, [(20, "target.object", "100")])
+        self.assertEqual(world.routes[20, "target.object"]["value"], "999")
+        return g, world
+
+    def test_failed_dead_sink_restore_is_retried_and_never_saved_as_the_prior_route(self):
+        g, world = self._park_then_fail_restore([999, 1000])
+        self.assertLessEqual(g._wait_timeout(20.0), gate.RESTORE_RETRY)
+        world.tick(23.5)
+        self.assertEqual(world.writes, [(20, "target.object", "100")] * 2)
+        self.assertEqual(g.parked, {})
+        self.assertIsNone(g.owner)
+
+        world.on_write = lambda: None
+        world.tick(27.0)
+        self.assertEqual(world.writes, [(20, "target.object", "100")] * 3)
+        self.assertEqual(world.routes[20, "target.object"]["value"], "100")
+        self.assertEqual(g.recovering, {})
+        self.assertEqual(g.parked, {})
+
+        world.tick(30.5)
+        self.assertIn(200, g.parked)
+        self.assertEqual(world.routes[20, "target.object"]["value"], "1000")
+        world.tick(31.0, sound=True)
+        self.assertEqual(g.parked, {})
+        self.assertEqual(world.routes[20, "target.object"]["value"], "100")
+
+    def test_pending_recovery_yields_to_a_manual_switch_or_a_reused_node_id(self):
+        speakers = {"value": "101", "type": "Spa:Id"}
+
+        def switch_to_speakers(world):
+            world.routes[20, "target.object"] = speakers
+            world.links[20] = 11
+
+        def reuse_node_id(world):
+            world.nodes[2] = _node(20, 300, "Stream/Output/Audio", "Other", app="Other")
+
+        for change in (switch_to_speakers, reuse_node_id):
+            with self.subTest(change=change.__name__):
+                g, world = self._park_then_fail_restore([999, 1000])
+                world.on_write = lambda: None
+                world.writes.clear()
+                change(world)
+                expected = dict(world.routes)
+                world.tick(21.0)
+                self.assertEqual(g.recovering, {})
+                world.tick(25.0)
+                world.tick(26.0, sound=True)
+                self.assertEqual(world.writes, [])
+                self.assertEqual(world.routes, expected)
+
+    def test_manual_switch_during_a_sibling_restore_is_never_overwritten(self):
+        g, world = self._simulated_gate({}, [999])
+        g.recorders[201] = g.recorders[200]
+        world.nodes.append(_node(21, 201, "Stream/Output/Audio", "SiblingB"))
+        world.links[21] = 10
+        g.last_sound = {200: 10.0, 201: 10.0}
+        g.last_pcm[201] = 14.0
+        world.tick(14.0)
+        self.assertEqual(set(g.parked), {200, 201})
+        world.writes.clear()
+        g.owner.poll.return_value = 1
+
+        def switch_sibling():
+            sibling = 21 if world.writes[-1][0] == 20 else 20
+            world.routes[sibling, "target.object"] = {"value": "101", "type": "Spa:Id"}
+            world.links[sibling] = 11
+
+        world.on_write = switch_sibling
+        world.tick(20.0)
+        self.assertEqual(len(world.writes), 1)
+        self.assertEqual([entry["value"] for entry in world.routes.values()], ["101"])
+        self.assertEqual(g.recovering, {})
+
+    def test_failed_live_sink_restore_keeps_the_original_route_while_a_sibling_is_parked(self):
+        headphones = {"value": "100", "type": "Spa:Id"}
+        g, world = self._simulated_gate({"target.object": headphones}, [999])
+        g.recorders[201] = g.recorders[200]
+        world.nodes.append(_node(99, 999, "Audio/Sink", "live-null-sink"))
+        world.nodes.append(_node(21, 201, "Stream/Output/Audio", "SiblingB"))
+        world.links[21] = 10
+        g.last_sound = {200: 10.0, 201: 10.0}
+        g.last_pcm[201] = 14.0
+        world.tick(14.0)
+        self.assertEqual(set(g.parked), {200, 201})
+        world.links.update({20: 99, 21: 99})
+        world.writes.clear()
+
+        world.on_write = Mock(side_effect=RuntimeError("pw-metadata failed"))
+        world.tick(15.0, sound=True)
+        self.assertTrue(g.closed)
+        self.assertEqual(set(g.parked), {201})
+        g.last_pcm[201] = 15.5
+        world.tick(15.5)
+        self.assertEqual(set(g.parked), {201})
+
+        world.on_write = lambda: None
+        world.tick(16.0)
+        self.assertEqual(world.routes[20, "target.object"]["value"], "100")
+        self.assertEqual(g.recovering, {})
+        self.assertEqual(set(g.parked), {201})
+
+    def test_snapshot_failure_during_unpark_all_keeps_the_original_route(self):
+        headphones = {"value": "100", "type": "Spa:Id"}
+        g, world = self._simulated_gate({"target.object": headphones}, [999])
+        g.last_sound[200] = 10.0
+        world.tick(14.0)
+        world.on_snapshot = Mock(side_effect=RuntimeError("pw-dump failed"))
+        with self.assertRaises(RuntimeError):
+            g.unpark_all()
+        self.assertEqual(g.parked, {})
+        self.assertIsNone(g.owner)
+
+        world.on_snapshot = lambda: None
+        world.tick(20.0)
+        self.assertEqual(world.routes[20, "target.object"]["value"], "100")
+        self.assertEqual(g.recovering, {})
+        self.assertEqual(g.parked, {})
+
+    def test_slow_recovery_does_not_consume_the_quiet_window(self):
+        headphones = {"value": "100", "type": "Spa:Id"}
+        for slow_stage in ("restore", "snapshot"):
+            with self.subTest(slow_stage=slow_stage):
+                g, world = self._simulated_gate({"target.object": headphones}, [999, 1000])
+                g.last_sound[200] = 10.0
+                world.tick(14.0)
+                world.writes.clear()
+                g.owner.poll.return_value = 1
+
+                def stall():
+                    world.clock += 3.1
+                    g.last_pcm[200] = world.clock
+
+                def stall_after_restore():
+                    if world.writes:
+                        stall()
+
+                if slow_stage == "restore":
+                    world.on_write = stall
+                else:
+                    world.on_snapshot = stall_after_restore
+                world.tick(20.0)
+                self.assertEqual(world.clock, 23.1)
+                self.assertEqual(world.writes, [(20, "target.object", "100")])
+                self.assertEqual(g.parked, {})
+                self.assertEqual(g.recovering, {})
+                self.assertIsNone(g.owner)
+
+                world.on_write = world.on_snapshot = lambda: None
+                world.tick(26.0)
+                self.assertEqual(g.parked, {})
+                world.tick(26.2)
+                self.assertIn(200, g.parked)
 
     def test_idle_wait_timeout_is_event_driven_and_meter_sets_dont_fallback(self):
         g = gate.SilenceGate("AA:BB:CC:DD:EE:FF")

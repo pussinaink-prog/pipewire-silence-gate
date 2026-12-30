@@ -19,12 +19,14 @@ import subprocess
 import sys
 import threading
 import time
+from typing import NamedTuple
 
 ADDRESS = re.compile(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}")
 QUIET = 3.0
 NOISE_FLOOR = 8       # 16-bit signed PCM amplitude (~ -72 dBFS); ignores dither
 IDLE_POLL = 15.0
 METER_RETRY = 3.0
+RESTORE_RETRY = 1.0
 PR_SET_PDEATHSIG = 1
 ROUTES = ("target.object", "target.node")
 EVENT_PREFIXES = ("added:", "removed:", "changed:")
@@ -263,6 +265,24 @@ def analyze_graph(items, names, parked_serials=(), null_node_id=None):
     }
 
 
+class NullSink(NamedTuple):
+    node_id: int
+    serial: int
+    name: str
+
+    def is_target(self, routes, node_id):
+        current = routes.get((node_id, "target.object"))
+        return current is not None and str(current["value"]) in (str(self.serial), self.name)
+
+
+class Recovery(NamedTuple):
+    """A stream sent back to its saved routes, kept until the graph confirms it left the sink."""
+
+    node_id: int
+    saved_routes: dict
+    sink: NullSink
+
+
 class SilenceGate:
     def __init__(self, address):
         self.names = (address, address.replace(":", "_"))
@@ -271,6 +291,7 @@ class SilenceGate:
         self.last_pcm = {}
         self.parked = {}
         self.parked_at = {}
+        self.recovering = {}
         self.app_routes = {}
         self.wake = threading.Event()
         self.stop_event = threading.Event()
@@ -281,6 +302,7 @@ class SilenceGate:
         self.owner = None
         self.null_node_id = None
         self.null_serial = None
+        self.null_name = None
         self.monitor = None
 
     @property
@@ -297,6 +319,12 @@ class SilenceGate:
         return recorder is not None and recorder.poll() is None
 
     def _wait_timeout(self, now=None):
+        timeout = self._idle_timeout(now)
+        if not self.recovering:
+            return timeout
+        return RESTORE_RETRY if timeout is None else min(timeout, RESTORE_RETRY)
+
+    def _idle_timeout(self, now):
         if not self.active:
             return None if self._monitor_alive() else IDLE_POLL
         if self.next_deadline is not None:
@@ -417,8 +445,8 @@ class SilenceGate:
     def step(self):
         items = snapshot()
         if self.owner is not None and self.owner.poll() is not None:
-            self._recover_dead_sink(items)
-            items = snapshot()
+            self._release_null_sink()
+        items = self._recover_streams(items)
         routes = default_routes(items)
 
         now = time.monotonic()
@@ -441,7 +469,7 @@ class SilenceGate:
                 self.parked.pop(serial, None)
                 self.parked_at.pop(serial, None)
 
-        for serial in graph["stray_on_null"]:
+        for serial in graph["stray_on_null"] - self.recovering.keys():
             node = streams[serial]
             app = props(node).get("application.name")
             inherited = self.app_routes.get(app) if app else None
@@ -466,9 +494,10 @@ class SilenceGate:
         monitored = graph["feeding"] | graph["parked_running"] | (graph["stray_on_null"] & self.parked.keys())
         self.listen(monitored, now)
 
+        parkable = graph["feeding"] - self.recovering.keys()
         to_park = [
             (serial, streams[serial])
-            for serial in graph["feeding"]
+            for serial in parkable
             if self._meter_alive(serial)
             and serial in self.last_pcm
             and now - self.last_pcm[serial] < QUIET
@@ -494,7 +523,7 @@ class SilenceGate:
                 self._destroy_null_sink()
 
         deadlines = []
-        for serial in graph["feeding"]:
+        for serial in parkable:
             if (
                 serial not in self.parked
                 and self._meter_alive(serial)
@@ -507,18 +536,41 @@ class SilenceGate:
             deadlines.append(last_seen + QUIET)
         self.next_deadline = min(deadlines) if deadlines else None
 
-    def _recover_dead_sink(self, items):
-        nodes = {item["id"]: item for item in items if item.get("type") == "PipeWire:Interface:Node"}
-        routes = default_routes(items)
-        for serial, (node_id, _) in list(self.parked.items()):
-            self._restart_quiet_window(serial)
-            current = routes.get((node_id, "target.object"))
-            if self.null_serial is not None and current is not None and str(current["value"]) == str(self.null_serial):
-                self._unpark_stream(serial, nodes, routes, keys=("target.object",))
-        self._destroy_null_sink()
+    def _release_null_sink(self):
+        for serial, (node_id, saved_routes) in self.parked.items():
+            self.recovering[serial] = Recovery(node_id, saved_routes, self._null_sink())
         self.parked.clear()
         self.parked_at.clear()
         self.app_routes.clear()
+        self._destroy_null_sink()
+
+    def _recover_streams(self, items):
+        waiting = list(self.recovering)
+        for serial in waiting:
+            self._drop_settled_recoveries(items)
+            if serial in self.recovering:
+                self._restore_routes(serial, ("target.object",))
+                items = snapshot()
+        self._drop_settled_recoveries(items)
+        for serial in waiting:
+            self._restart_quiet_window(serial)
+        return items
+
+    def _drop_settled_recoveries(self, items):
+        nodes = {item["id"]: item for item in items if item.get("type") == "PipeWire:Interface:Node"}
+        routes = default_routes(items)
+        for serial, (node_id, _, sink) in list(self.recovering.items()):
+            same_stream = props(nodes.get(node_id, {})).get("object.serial") == serial
+            if not same_stream or not sink.is_target(routes, node_id):
+                del self.recovering[serial]
+
+    def _restore_routes(self, serial, keys):
+        node_id, saved_routes, _ = self.recovering[serial]
+        for key in keys:
+            try:
+                set_metadata(node_id, key, saved_routes.get(key))
+            except Exception as error:
+                print(f"Silence gate restore {serial}/{key}:", error, flush=True)
 
     def _still_feeding(self, serial, node_id, saved_routes):
         items = snapshot()
@@ -633,6 +685,7 @@ class SilenceGate:
                 if sink:
                     self.null_node_id = sink["id"]
                     self.null_serial = props(sink)["object.serial"]
+                    self.null_name = name
                     return
                 if time.monotonic() > deadline:
                     raise RuntimeError("Could not create the temporary silent output")
@@ -652,39 +705,37 @@ class SilenceGate:
             self.owner = None
         self.null_node_id = None
         self.null_serial = None
+        self.null_name = None
 
-    def _unpark_stream(self, serial, nodes, routes, keys=ROUTES):
+    def _null_sink(self):
+        return NullSink(self.null_node_id, self.null_serial, self.null_name)
+
+    def _unpark_stream(self, serial, nodes, routes):
         entry = self.parked.pop(serial, None)
         self.parked_at.pop(serial, None)
         if entry is None:
             return
         node_id, saved_routes = entry
-        current = routes.get((node_id, "target.object"))
-        if current is not None and str(current["value"]) != str(self.null_serial):
+        sink = self._null_sink()
+        if (node_id, "target.object") in routes and not sink.is_target(routes, node_id):
             return  # The user has since moved this stream to another output.
         if props(nodes.get(node_id, {})).get("object.serial") == serial:
-            for key in keys:
-                try:
-                    set_metadata(node_id, key, saved_routes.get(key))
-                except Exception as error:
-                    print(f"Silence gate restore {serial}/{key}:", error, flush=True)
+            self.recovering[serial] = Recovery(node_id, saved_routes, sink)
+            self._restore_routes(serial, ROUTES)
 
     def unpark_all(self, items=None):
-        if not self.parked and not self.closed:
+        if not self.parked and not self.recovering and not self.closed:
             return
         try:
+            if items is None and (self.parked or self.recovering):
+                items = self._recover_streams(snapshot())
             if self.parked:
-                if items is None:
-                    items = snapshot()
                 nodes = {item["id"]: item for item in items if "id" in item}
                 routes = default_routes(items)
                 for serial in list(self.parked):
                     self._unpark_stream(serial, nodes, routes)
         finally:
-            self.parked.clear()
-            self.parked_at.clear()
-            self.app_routes.clear()
-            self._destroy_null_sink()
+            self._release_null_sink()
 
 
 def bluetooth_address(text):
