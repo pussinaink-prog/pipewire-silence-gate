@@ -415,6 +415,187 @@ class GateChecks(unittest.TestCase):
         self.assertIsNone(g.owner)
         self.assertIsNone(g.null_serial)
 
+    def _simulated_gate(self, routes, created_serials):
+        g = gate.SilenceGate("AA:BB:CC:DD:EE:FF")
+        meter = Mock()
+        meter.poll.return_value = None
+        g.recorders[200] = meter
+        world = Mock()
+        world.routes = {(20, key): entry for key, entry in routes.items()}
+        world.nodes = [
+            _node(10, 100, "Audio/Sink", "bluez_output.AA:BB:CC:DD:EE:FF"),
+            _node(11, 101, "Audio/Sink", "alsa_output.speakers"),
+            _node(20, 200, "Stream/Output/Audio", "BrowserA", app="Browser"),
+        ]
+        world.links = {20: 10}
+        world.writes = []
+        world.during_creation = lambda: None
+        world.defer_writes = False
+        serials = iter(created_serials)
+
+        def fake_snapshot():
+            entries = [
+                {"subject": subject, "key": key, **entry}
+                for (subject, key), entry in world.routes.items()
+            ]
+            return [*world.nodes, *(_link(*pair) for pair in world.links.items()), _meta(entries)]
+
+        def fake_set(subject, key, entry):
+            world.writes.append((subject, key, entry and str(entry["value"])))
+            if world.defer_writes:
+                return
+            if entry is None:
+                world.routes.pop((subject, key), None)
+            else:
+                world.routes[subject, key] = {"value": entry["value"], "type": entry["type"]}
+
+        def fake_create():
+            g.owner = Mock()
+            g.owner.poll.return_value = None
+            g.null_node_id = 99
+            g.null_serial = next(serials)
+            world.during_creation()
+
+        def tick(now, sound=False):
+            g.last_pcm[200] = now
+            if sound:
+                g.last_sound[200] = now
+            with patch.object(gate.time, "monotonic", return_value=now):
+                g.step()
+
+        world.tick = tick
+        for replacement in (
+            patch.object(gate, "snapshot", side_effect=fake_snapshot),
+            patch.object(gate, "set_metadata", side_effect=fake_set),
+            patch.object(gate.subprocess, "Popen", side_effect=AssertionError("no live processes")),
+            patch.object(g, "_create_null_sink", side_effect=fake_create),
+            patch.object(g, "listen"),
+        ):
+            replacement.start()
+            self.addCleanup(replacement.stop)
+        return g, world
+
+    def test_manual_switch_during_sink_creation_is_never_overwritten(self):
+        headphones = {"value": "100", "type": "Spa:Id"}
+        speakers = {"value": "101", "type": "Spa:Id"}
+        for relinked in (True, False):
+            with self.subTest(relinked=relinked):
+                g, world = self._simulated_gate({"target.object": headphones}, [999])
+                g.last_sound[200] = 10.0
+
+                def switch_to_speakers():
+                    world.routes[20, "target.object"] = speakers
+                    if relinked:
+                        world.links[20] = 11
+
+                world.during_creation = switch_to_speakers
+                world.tick(14.0)
+                self.assertEqual(g.parked, {})
+                self.assertEqual(g.app_routes, {})
+                self.assertIsNone(g.owner)
+                self.assertEqual(g.last_sound[200], 14.0)
+                world.links[20] = 11
+                world.tick(14.1)
+                world.tick(18.0, sound=True)
+                self.assertEqual(world.writes, [])
+                self.assertEqual(world.routes[20, "target.object"], speakers)
+
+    def test_link_change_during_sink_creation_skips_the_stream(self):
+        g, world = self._simulated_gate({}, [999])
+        g.last_sound[200] = 10.0
+        world.during_creation = lambda: world.links.update({20: 11})
+        world.tick(14.0)
+        self.assertEqual(world.writes, [])
+        self.assertEqual(g.parked, {})
+
+    def test_node_id_reused_during_sink_creation_is_never_redirected(self):
+        g, world = self._simulated_gate({}, [999])
+        g.last_sound[200] = 10.0
+
+        def reuse_node_id():
+            world.nodes[2] = _node(20, 300, "Stream/Output/Audio", "Other", app="Other")
+
+        world.during_creation = reuse_node_id
+        world.tick(14.0)
+        world.tick(14.1, sound=True)
+        self.assertEqual(world.writes, [])
+        self.assertEqual(g.parked, {})
+        self.assertIsNone(g.owner)
+
+    def test_unchanged_stream_still_parks_when_a_sibling_changes_during_sink_creation(self):
+        g, world = self._simulated_gate({}, [999])
+        g.recorders[201] = g.recorders[200]
+        world.nodes.append(_node(21, 201, "Stream/Output/Audio", "BrowserB", app="Browser"))
+        world.links[21] = 10
+        g.last_sound = {200: 10.0, 201: 10.0}
+        g.last_pcm[201] = 14.0
+        world.during_creation = lambda: world.links.update({20: 11})
+        world.tick(14.0)
+        self.assertEqual(world.writes, [(21, "target.object", "999")])
+        self.assertEqual(set(g.parked), {201})
+        self.assertTrue(g.closed)
+
+    def test_manual_switch_while_parked_survives_resume(self):
+        speakers = {"value": "101", "type": "Spa:Id"}
+        g, world = self._simulated_gate({}, [999])
+        g.last_sound[200] = 10.0
+        world.tick(14.0)
+        self.assertEqual(world.writes, [(20, "target.object", "999")])
+        world.writes.clear()
+        world.routes[20, "target.object"] = speakers
+        world.tick(15.0, sound=True)
+        self.assertEqual(world.writes, [])
+        self.assertEqual(g.parked, {})
+
+    def test_dead_owner_recovery_never_reparks_with_the_dead_sink_as_saved_route(self):
+        headphones = {"value": "100", "type": "Spa:Id"}
+        for metadata_lags in (False, True):
+            with self.subTest(metadata_lags=metadata_lags):
+                g, world = self._simulated_gate({"target.object": headphones}, [999, 1000])
+                g.last_sound[200] = 10.0
+                world.tick(14.0)
+                self.assertEqual(world.writes, [(20, "target.object", "999")])
+
+                world.writes.clear()
+                g.owner.poll.return_value = 1
+                world.defer_writes = metadata_lags
+                world.tick(20.0)
+                self.assertEqual(world.writes, [(20, "target.object", "100")])
+                self.assertEqual(g.parked, {})
+                self.assertIsNone(g.owner)
+
+                world.defer_writes = False
+                world.routes[20, "target.object"] = headphones
+                world.tick(23.5)
+                self.assertIn(200, g.parked)
+                world.tick(24.0, sound=True)
+                self.assertEqual(world.writes, [
+                    (20, "target.object", "100"),
+                    (20, "target.object", "1000"),
+                    (20, "target.object", "100"),
+                    (20, "target.node", None),
+                ])
+                self.assertEqual(world.routes, {(20, "target.object"): headphones})
+                self.assertEqual(g.parked, {})
+
+    def test_dead_owner_recovery_continues_with_a_fresh_graph(self):
+        g, world = self._simulated_gate({}, [999])
+        g.last_sound[200] = 10.0
+        world.tick(14.0)
+        world.links[20] = 99
+        world.nodes.append(_node(99, 999, "Audio/Sink", "dead-sink"))
+        g.owner.poll.return_value = 1
+        recover = g._unpark_stream
+
+        def relink(*args, **kwargs):
+            recover(*args, **kwargs)
+            world.nodes.pop()
+            world.links[20] = 10
+
+        with patch.object(g, "_unpark_stream", side_effect=relink):
+            world.tick(20.0)
+        self.assertEqual(g.listen.call_args.args[0], {200})
+
     def test_idle_wait_timeout_is_event_driven_and_meter_sets_dont_fallback(self):
         g = gate.SilenceGate("AA:BB:CC:DD:EE:FF")
         mon = Mock()

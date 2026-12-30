@@ -416,17 +416,10 @@ class SilenceGate:
 
     def step(self):
         items = snapshot()
-        routes = default_routes(items)
         if self.owner is not None and self.owner.poll() is not None:
-            nodes = {item["id"]: item for item in items if item.get("type") == "PipeWire:Interface:Node"}
-            for serial, (node_id, _) in list(self.parked.items()):
-                current = routes.get((node_id, "target.object"))
-                if self.null_serial is not None and current is not None and str(current["value"]) == str(self.null_serial):
-                    self._unpark_stream(serial, nodes, routes, keys=("target.object",))
-            self._destroy_null_sink()
-            self.parked.clear()
-            self.parked_at.clear()
-            self.app_routes.clear()
+            self._recover_dead_sink(items)
+            items = snapshot()
+        routes = default_routes(items)
 
         now = time.monotonic()
         graph = analyze_graph(items, self.names, self.parked.keys(), self.null_node_id)
@@ -487,12 +480,18 @@ class SilenceGate:
 
             for serial, node in to_park:
                 saved = {key: routes.get((node["id"], key)) for key in ROUTES}
+                if not self._still_feeding(serial, node["id"], saved):
+                    self._restart_quiet_window(serial)
+                    continue
                 self.parked[serial] = (node["id"], saved)
                 self.parked_at[serial] = now
                 app = props(node).get("application.name")
                 if app:
                     self.app_routes[app] = dict(saved)
                 set_metadata(node["id"], "target.object", {"value": str(self.null_serial), "type": "Spa:Id"})
+
+            if not self.parked:
+                self._destroy_null_sink()
 
         deadlines = []
         for serial in graph["feeding"]:
@@ -507,6 +506,31 @@ class SilenceGate:
             last_seen = self.last_pcm.get(serial, self.parked_at.get(serial, now))
             deadlines.append(last_seen + QUIET)
         self.next_deadline = min(deadlines) if deadlines else None
+
+    def _recover_dead_sink(self, items):
+        nodes = {item["id"]: item for item in items if item.get("type") == "PipeWire:Interface:Node"}
+        routes = default_routes(items)
+        for serial, (node_id, _) in list(self.parked.items()):
+            self._restart_quiet_window(serial)
+            current = routes.get((node_id, "target.object"))
+            if self.null_serial is not None and current is not None and str(current["value"]) == str(self.null_serial):
+                self._unpark_stream(serial, nodes, routes, keys=("target.object",))
+        self._destroy_null_sink()
+        self.parked.clear()
+        self.parked_at.clear()
+        self.app_routes.clear()
+
+    def _still_feeding(self, serial, node_id, saved_routes):
+        items = snapshot()
+        graph = analyze_graph(items, self.names, self.parked.keys(), self.null_node_id)
+        if serial not in graph["feeding"] or graph["streams"][serial]["id"] != node_id:
+            return False
+        routes = default_routes(items)
+        return all(routes.get((node_id, key)) == saved_routes[key] for key in ROUTES)
+
+    def _restart_quiet_window(self, serial):
+        if serial in self.recorders:
+            self.last_sound[serial] = time.monotonic()
 
     def listen(self, monitored, now):
         for serial in list(self.recorders):
