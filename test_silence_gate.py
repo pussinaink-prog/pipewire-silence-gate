@@ -706,11 +706,57 @@ class GateChecks(unittest.TestCase):
         world.tick(15.5)
         self.assertEqual(set(g.parked), {201})
 
-        world.on_write = lambda: None
+        world.on_write = lambda: world.links.update({20: 10})
         world.tick(16.0)
         self.assertEqual(world.routes[20, "target.object"]["value"], "100")
         self.assertEqual(g.recovering, {})
         self.assertEqual(set(g.parked), {201})
+
+    def test_restored_default_route_stays_protected_until_the_stream_leaves_the_null_sink(self):
+        headphones = {"value": "100", "type": "Spa:Id"}
+        speakers = {"value": "101", "type": "Spa:Id"}
+        for switched, state in ((False, "running"), (False, "idle"), (True, "running")):
+            with self.subTest(switched=switched, state=state):
+                g, world = self._simulated_gate({}, [999])
+                g.recorders[201] = g.recorders[200]
+                world.nodes.append(_node(99, 999, "Audio/Sink", "live-null-sink"))
+                app = gate.props(world.nodes[2])["application.name"]
+                world.nodes.append(_node(21, 201, "Stream/Output/Audio", "SiblingB", app=app))
+                world.links[21] = 10
+                world.routes[21, "target.object"] = headphones
+                g.last_sound = {200: 10.0, 201: 10.0}
+                g.last_pcm[201] = 14.0
+                world.tick(14.0)
+                self.assertEqual(set(g.parked), {200, 201})
+                g.app_routes[app] = {"target.object": headphones, "target.node": None}
+                world.links.update({20: 99, 21: 99})
+                world.writes.clear()
+
+                world.tick(15.0, sound=True)
+                restores = [(20, "target.object", None), (20, "target.node", None)]
+                self.assertEqual(world.writes, restores)
+                self.assertNotIn((20, "target.object"), world.routes)
+
+                if switched:
+                    world.routes[20, "target.object"] = speakers
+                expected = dict(world.routes)
+                world.nodes[2]["info"]["state"] = state
+                for now in (15.5, 16.0):
+                    g.last_pcm[201] = now
+                    world.tick(now, sound=True)
+                    self.assertEqual(world.writes, restores)
+                    self.assertIn(200, g.recovering)
+                    self.assertEqual(set(g.parked), {201})
+                self.assertLessEqual(g._wait_timeout(16.0), gate.RESTORE_RETRY)
+
+                world.nodes[2]["info"]["state"] = "running"
+                world.links[20] = 11 if switched else 10
+                g.last_pcm[201] = 16.5
+                world.tick(16.5, sound=True)
+                self.assertEqual(g.recovering, {})
+                self.assertEqual(set(g.parked), {201})
+                self.assertEqual(world.writes, restores)
+                self.assertEqual(world.routes, expected)
 
     def test_snapshot_failure_during_unpark_all_keeps_the_original_route(self):
         headphones = {"value": "100", "type": "Spa:Id"}

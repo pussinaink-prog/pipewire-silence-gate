@@ -235,9 +235,10 @@ def analyze_graph(items, names, parked_serials=(), null_node_id=None):
     parked_running = set()
     stray_on_null = set()
     reclaimed = set()
+    reached = {serial: reached_sinks(node["id"]) for serial, node in streams.items()}
 
     for serial, node in streams.items():
-        targets = reached_sinks(node["id"])
+        targets = reached[serial]
         running = node.get("info", {}).get("state") == "running"
         if serial in parked_set:
             other_real_sinks = targets - headphone_ids - ({null_node_id} if null_node_id is not None else set())
@@ -257,6 +258,7 @@ def analyze_graph(items, names, parked_serials=(), null_node_id=None):
     return {
         "nodes": nodes,
         "streams": streams,
+        "reached": reached,
         "headphone_ids": headphone_ids,
         "feeding": feeding,
         "parked_running": parked_running,
@@ -274,10 +276,15 @@ class NullSink(NamedTuple):
         current = routes.get((node_id, "target.object"))
         return current is not None and str(current["value"]) in (str(self.serial), self.name)
 
+    def is_reached(self, graph, stream_serial):
+        node = graph["nodes"].get(self.node_id, {})
+        return (
+            props(node).get("object.serial") == self.serial
+            and self.node_id in graph["reached"].get(stream_serial, ())
+        )
+
 
 class Recovery(NamedTuple):
-    """A stream sent back to its saved routes, kept until the graph confirms it left the sink."""
-
     node_id: int
     saved_routes: dict
     sink: NullSink
@@ -548,7 +555,8 @@ class SilenceGate:
         waiting = list(self.recovering)
         for serial in waiting:
             self._drop_settled_recoveries(items)
-            if serial in self.recovering:
+            recovery = self.recovering.get(serial)
+            if recovery and recovery.sink.is_target(default_routes(items), recovery.node_id):
                 self._restore_routes(serial, ("target.object",))
                 items = snapshot()
         self._drop_settled_recoveries(items)
@@ -557,11 +565,12 @@ class SilenceGate:
         return items
 
     def _drop_settled_recoveries(self, items):
-        nodes = {item["id"]: item for item in items if item.get("type") == "PipeWire:Interface:Node"}
+        graph = analyze_graph(items, self.names)
         routes = default_routes(items)
         for serial, (node_id, _, sink) in list(self.recovering.items()):
-            same_stream = props(nodes.get(node_id, {})).get("object.serial") == serial
-            if not same_stream or not sink.is_target(routes, node_id):
+            same_stream = props(graph["nodes"].get(node_id, {})).get("object.serial") == serial
+            on_sink = sink.is_target(routes, node_id) or sink.is_reached(graph, serial)
+            if not same_stream or not on_sink:
                 del self.recovering[serial]
 
     def _restore_routes(self, serial, keys):
